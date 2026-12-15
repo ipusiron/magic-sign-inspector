@@ -17,8 +17,15 @@ function showFileInfo(file) {
   document.querySelector('#fileInfoType').textContent = file.type || 'application/octet-stream';
   
   // Reset hash status
-  document.querySelector('#hashStatus').textContent = tf('info.calculating');
+  setHashStatus('info.calculating');
   document.querySelector('#hashStatus').className = 'hash-status';
+  for (const id of ['MD5', 'SHA1', 'SHA256', 'Entropy']) {
+    const pending = document.createElement('span');
+    pending.className = id === 'Entropy' ? 'entropy-loading' : 'hash-loading';
+    pending.dataset.i18n = 'info.calculatingIcon';
+    pending.textContent = tf(pending.dataset.i18n);
+    document.querySelector('#fileInfo' + id).replaceChildren(pending);
+  }
   
   // Reset analysis fields
   document.querySelector('#fileInfoPatterns').textContent = tf('info.scanWait');
@@ -41,10 +48,16 @@ function formatFileSize(bytes) {
   return `<strong>${size} ${sizes[i]}</strong><span class="size-bytes">(${bytes.toLocaleString()} bytes)</span>`;
 }
 
-async function calculateFileHashes(buffer) {
+function setHashStatus(key) {
+  const status = document.querySelector('#hashStatus');
+  status.dataset.i18n = key;
+  status.textContent = tf(key);
+}
+
+async function calculateFileHashes(buffer, current = () => true) {
   try {
     // Start MD5 calculation separately (using custom implementation)
-    const md5Promise = calculateMD5(buffer);
+    const md5Promise = calculateMD5(buffer).catch(() => null);
     
     // Calculate SHA hashes in parallel using Web Crypto API
     const [sha1, sha256] = await Promise.all([
@@ -52,25 +65,22 @@ async function calculateFileHashes(buffer) {
       calculateHashDirect(buffer, 'SHA-256')
     ]);
     
+    if (!current()) return;
     // Update SHA hashes immediately
     updateHashUI('SHA1', sha1);
     updateHashUI('SHA256', sha256);
     
     // Wait for MD5 and update
-    try {
-      const md5 = await md5Promise;
-      updateHashUI('MD5', md5);
-    } catch (md5Error) {
-      console.warn('MD5 calculation failed:', md5Error);
-      updateHashUI('MD5', tf('info.md5Unsupported'));
-    }
+    const md5 = await md5Promise;
+    if (!current()) return;
+    updateHashUI('MD5', md5 ?? tf('info.md5Unsupported'));
     
-    document.querySelector('#hashStatus').textContent = tf('info.done');
+    setHashStatus('info.done');
     document.querySelector('#hashStatus').className = 'hash-status completed';
     
   } catch (error) {
-    console.error('Hash calculation failed:', error);
-    document.querySelector('#hashStatus').textContent = tf('info.error');
+    if (!current()) return;
+    setHashStatus('info.error');
     document.querySelector('#hashStatus').className = 'hash-status error';
     
     // Show error in hash fields

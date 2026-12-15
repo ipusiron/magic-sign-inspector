@@ -21,12 +21,16 @@ let STATE = {
   dict: { version:"1.0", entries:[] },
   selectedId: null,
   file: null,
+  reading: null,
   buffer: null,
   worker: null,
   hex: null,
   hits: [],
+  scanned: false,
   selectedHitIndex: null, // -1 = no selection (show all), null = no hits, >=0 = specific hit
   batch: [], // 一括チェックの結果
+  batchJob: null,
+  batchFailures: [],
   theme: readSavedTheme()
 };
 
@@ -47,6 +51,7 @@ async function init(){
   document.addEventListener("languagechange", () => {
     renderSigTable();
     renderHits(STATE.hits);
+    if (STATE.scanned) updateFileInfoWithScanResults(STATE.hits);
     renderAppended();
     renderExtensionCheck();
     renderBatch();
@@ -145,11 +150,12 @@ function setupFileInfoHandlers() {
       
       // 表示中の文言で判定すると言語を変えたときに壊れる。16進数かどうかで見る
       if (/^[0-9a-f]{32,128}$/i.test(hashValue)) {
+        const buffer = STATE.buffer;
+        if (!navigator.clipboard?.writeText) return alert(t('toast.copyFailed'));
         navigator.clipboard.writeText(hashValue).then(() => {
-          showHashCopyToast(hashType.toUpperCase());
-        }).catch(err => {
-          console.error('Hash copy failed:', err);
-          alert(t('toast.copyFailed'));
+          if (STATE.buffer === buffer) showHashCopyToast(hashType.toUpperCase());
+        }).catch(() => {
+          if (STATE.buffer === buffer) alert(t('toast.copyFailed'));
         });
       }
     }
@@ -190,7 +196,7 @@ function initMobileTouchHandlers() {
     const hint = qs('#mobileTabHint');
     if (hint) {
       hint.style.display = 'none';
-      localStorage.setItem('msi_mobile_hint_seen', 'true');
+      try { localStorage.setItem('msi_mobile_hint_seen', 'true'); } catch { /* 今回だけ閉じる */ }
     }
     // Remove listeners after first use
     document.removeEventListener('touchstart', hideHintOnInteraction);
@@ -198,7 +204,9 @@ function initMobileTouchHandlers() {
   };
   
   // Only show hint if not seen before
-  if (!localStorage.getItem('msi_mobile_hint_seen')) {
+  let seen = false;
+  try { seen = !!localStorage.getItem('msi_mobile_hint_seen'); } catch { /* 保存なしでも起動する */ }
+  if (!seen) {
     setTimeout(() => {
       document.addEventListener('touchstart', hideHintOnInteraction, { once: true });
       document.addEventListener('click', hideHintOnInteraction, { once: true });
@@ -212,12 +220,25 @@ function initMobileTouchHandlers() {
   // document への touchend で preventDefault すると、合成されるクリックまで止まり、
   // タッチ端末でボタンが反応しなくなる。
   
-  tabPanels.addEventListener('touchend', (e) => {
-    if (isScrolling || Math.abs(e.changedTouches[0].clientX - startX) < 80) {
-      return;
+  const tabPanels = qs('.tab-panels');
+  let start = null;
+  tabPanels.addEventListener('touchstart', (e) => {
+    start = null;
+    if (e.touches.length !== 1 || e.target.closest('input, textarea, select, button, a, #hexView')) return;
+    // 横スクロールできる表の中では、タブ移動より表の操作を優先する。
+    for (let node = e.target; node && node !== tabPanels; node = node.parentElement) {
+      if (node.scrollWidth > node.clientWidth && /auto|scroll/.test(getComputedStyle(node).overflowX)) return;
     }
-    
-    const deltaX = e.changedTouches[0].clientX - startX;
+    start = e.touches[0];
+  }, { passive: true });
+  tabPanels.addEventListener('touchcancel', () => { start = null; });
+  tabPanels.addEventListener('touchend', (e) => {
+    const from = start;
+    start = null;
+    const end = e.changedTouches[0];
+    if (!from || !end || e.touches.length || from.identifier !== end.identifier) return;
+    const deltaX = end.clientX - from.clientX;
+    if (Math.abs(deltaX) < 80 || Math.abs(deltaX) <= Math.abs(end.clientY - from.clientY)) return;
     const currentTab = qs('.main-tab.active');
     const allTabs = qsa('.main-tab');
     const currentIndex = allTabs.indexOf(currentTab);
@@ -500,7 +521,11 @@ function setupBatch(){
   if (!input || !drop) return;
 
   qs("#batchOpenBtn").addEventListener("click", () => input.click());
-  input.addEventListener("change", (e) => runBatch([...e.target.files]));
+  input.addEventListener("change", () => {
+    const files = [...input.files];
+    input.value = "";
+    runBatch(files);
+  });
   ;["dragenter","dragover"].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("drag"); }));
   ;["dragleave","drop"].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("drag"); }));
   drop.addEventListener("drop", (e) => {
@@ -509,22 +534,36 @@ function setupBatch(){
   });
   qs("#batchExportBtn").addEventListener("click", exportBatchCsv);
   qs("#batchClearBtn").addEventListener("click", () => {
-    STATE.batch = [];
+    resetBatch();
     renderBatch();
   });
 }
 
+function resetBatch(){
+  STATE.batchJob?.cancel?.();
+  STATE.batchJob = null;
+  STATE.batch = [];
+  STATE.batchFailures = [];
+}
+
 /** 1ファイルを走査する。worker は使い捨てにして、途中で止まっても後を引かせない */
-function scanOneFile(segments, fileSize, entries){
-  return new Promise((resolve) => {
+function scanOneFile(segments, fileSize, entries, job){
+  return new Promise((resolve, reject) => {
     const worker = new Worker("js/worker.js");
-    const done = (value) => { worker.terminate(); resolve(value); };
+    const finish = () => { worker.terminate(); job.cancel = null; };
+    const fail = () => { finish(); reject(new Error("Scan failed")); };
+    job.cancel = () => { finish(); resolve(null); };
     worker.onmessage = (e) => {
-      if (e.data.type === "done") done({ hits: e.data.hits || [], trailerChecked: e.data.trailerChecked !== false });
-      if (e.data.type === "error") done({ hits: [], trailerChecked: false });
+      if (e.data.type === "done") {
+        finish();
+        resolve({ hits: e.data.hits || [], trailerChecked: e.data.trailerChecked !== false });
+      }
+      if (e.data.type === "error") fail();
     };
-    worker.onerror = () => done({ hits: [], trailerChecked: false });
-    worker.postMessage({ cmd: "scan", fileSize, segments, signatures: entries });
+    worker.onerror = (event) => { event.preventDefault(); fail(); };
+    worker.onmessageerror = fail;
+    try { worker.postMessage({ cmd: "scan", fileSize, segments, signatures: entries }); }
+    catch { fail(); }
   });
 }
 
@@ -564,26 +603,34 @@ async function runBatch(files){
   const targets = files.slice(0, BATCH_LIMIT);
   if (files.length > BATCH_LIMIT) toast(t("batch.limit", { limit: BATCH_LIMIT }));
 
-  STATE.batch = [];
+  resetBatch();
+  const job = { total: targets.length, done: 0 };
+  STATE.batchJob = job;
   renderBatch();
-  const status = qs("#batchStatus");
 
   for (let i = 0; i < targets.length; i += 1) {
     const file = targets[i];
-    status.textContent = t("batch.running", { done: i, total: targets.length });
     try {
       const segments = await readBatchSegments(file);
-      const { hits, trailerChecked } = await scanOneFile(segments, file.size, entries);
+      if (STATE.batchJob !== job) return;
+      const result = await scanOneFile(segments, file.size, entries, job);
+      if (STATE.batchJob !== job) return;
+      const { hits, trailerChecked } = result;
       const sha256 = file.size <= 64 * 1024 * 1024 ? await sha256Of(file) : "";
+      if (STATE.batchJob !== job) return;
       const appendedNames = await identifyAppendedInBatch(file, hits, trailerChecked);
+      if (STATE.batchJob !== job) return;
       STATE.batch.push(summarizeFile({ name: file.name, size: file.size, hits, trailerChecked, sha256, appendedNames }));
     } catch (err) {
+      if (STATE.batchJob !== job) return;
       debugLog("batch read failed", err);
-      toast(t("batch.readError", { name: file.name }));
+      STATE.batchFailures.push(file.name);
     }
     // 1件ごとに出す。全部終わるまで真っ白、を避ける
-    renderBatch(targets.length, i + 1);
+    job.done = i + 1;
+    renderBatch();
   }
+  STATE.batchJob = null;
   renderBatch();
 }
 
@@ -598,7 +645,7 @@ function batchTrailerCell(row){
   return el("td", {}, [el("span", { class: cls, text: t(key) })]);
 }
 
-function renderBatch(total, done){
+function renderBatch(){
   const tbody = qs("#batchTbody");
   const status = qs("#batchStatus");
   if (!tbody) return;
@@ -623,9 +670,13 @@ function renderBatch(total, done){
   }));
 
   qs("#batchExportBtn").disabled = rows.length === 0;
-  qs("#batchClearBtn").disabled = rows.length === 0;
-  if (typeof total === "number") status.textContent = t("batch.running", { done, total });
-  else status.textContent = rows.length ? t("batch.done", { total: rows.length }) : t("batch.empty");
+  const { batchJob, batchFailures } = STATE;
+  qs("#batchClearBtn").disabled = !batchJob && !rows.length && !batchFailures.length;
+  const message = batchJob ? t("batch.running", { done: batchJob.done, total: batchJob.total })
+    : rows.length || batchFailures.length ? t("batch.done", { total: rows.length }) : t("batch.empty");
+  status.textContent = batchFailures.length
+    ? message + " " + t("batch.failed", { count: batchFailures.length, names: shortList(batchFailures) })
+    : message;
 }
 
 const BATCH_CSV_HEADERS = () => [
@@ -674,14 +725,20 @@ function onTab(e){
 /* ------------ Load default signatures ------------ */
 async function loadDefaultDict(){
   // Try to load from localStorage first
-  const saved = localStorage.getItem("msi_dict");
+  let saved;
+  try { saved = localStorage.getItem("msi_dict"); } catch { disableAutosave(); }
   if (saved && qs("#setAutosave")?.checked !== false) {
     try {
-      STATE.dict = JSON.parse(saved);
+      const dict = JSON.parse(saved);
+      if (!Array.isArray(dict?.entries) || dict.entries.some(e => !e || typeof e.name !== "string")) {
+        throw new Error("Invalid saved dictionary");
+      }
+      STATE.dict = dict;
       debugLog("Loaded dictionary from localStorage");
       return;
     } catch (err) {
-      console.warn("Failed to load from localStorage, loading default:", err);
+      // 復元できない保存データに既定の辞書を上書きしない。
+      disableAutosave();
     }
   }
   
@@ -749,9 +806,7 @@ async function loadEnhancedDictionaries() {
   if (totalAdded > 0) {
     debugLog(`Total enhanced signatures loaded: ${totalAdded}`);
     // Save the enhanced dictionary to localStorage
-    if (qs("#setAutosave")?.checked !== false) {
-      localStorage.setItem("msi_dict", JSON.stringify(STATE.dict));
-    }
+    saveLocal();
   }
 }
 
@@ -968,6 +1023,7 @@ async function onFileInput(e){
       return;
     }
     const file = e.target.files[0];
+    e.target.value = "";
     if (file) {
       await openFile(file);
     }
@@ -998,6 +1054,12 @@ async function openFile(file){
     return;
   }
   
+  // ファイル名と内容を読込成功時にまとめて切り替える。
+  const request = {};
+  STATE.reading = request;
+  const current = () => STATE.reading === request;
+  cancelScan();
+  qs("#startScanBtn").disabled = true;
   // Show loading state with progress
   const dropArea = qs("#dropArea");
   if (dropArea) dropArea.classList.add("loading");
@@ -1009,14 +1071,18 @@ async function openFile(file){
   showLoading(t("toast.reading", { name: file.name }));
   
   try {
-    STATE.file = file;
-    
     // Enhanced file reading with chunking for better performance
-    const buffer = await readFileWithChunking(file);
+    const buffer = await readFileWithChunking(file, current);
+    if (!current()) return;
     if (!buffer) {
       throw new Error(t("toast.emptyBuffer"));
     }
+    STATE.file = file;
     STATE.buffer = buffer;
+    STATE.scanned = false;
+    STATE.hex.clear();
+    STATE.hex.closeFind();
+    qs("#hexView .hex-partial-info")?.remove();
     
     // Show and populate file info panel
     showFileInfo(file);
@@ -1034,23 +1100,26 @@ async function openFile(file){
     
     // Progressive HEX view initialization based on file size
     await initializeHexViewProgressive(file, buffer);
+    if (!current()) return;
     
     // Small delay to show completion
     await new Promise(resolve => setTimeout(resolve, 100));
     
-    toast(t("toast.readDoneDetail", { name: file.name, bytes: file.size.toLocaleString() }));
+    if (current()) toast(t("toast.readDoneDetail", { name: file.name, bytes: file.size.toLocaleString() }));
   } catch(err) {
-    console.error('File loading error:', err);
-    alert(t("toast.readError", { message: err.message }));
+    if (current()) alert(t("toast.readError", { message: err.message }));
   } finally {
-    if (dropArea) dropArea.classList.remove("loading");
-    hideLoading();
-    const progressWrap = qs("#progressWrap");
-    if (progressWrap) progressWrap.hidden = true;
+    if (current()) {
+      STATE.reading = null;
+      qs("#startScanBtn").disabled = false;
+      if (dropArea) dropArea.classList.remove("loading");
+      hideLoading();
+      if (progressWrap) progressWrap.hidden = true;
+    }
   }
 }
 
-function readFileWithChunking(file) {
+function readFileWithChunking(file, current) {
   return new Promise((resolve, reject) => {
     if (!file) {
       reject(new Error(t("toast.noFile")));
@@ -1067,7 +1136,7 @@ function readFileWithChunking(file) {
     
     if (!isLargeFile) {
       // Use standard FileReader for smaller files
-      return readFileStandard(file).then(resolve).catch(reject);
+      return readFileStandard(file, current).then(resolve).catch(reject);
     }
     
     // Chunked reading for large files
@@ -1076,6 +1145,7 @@ function readFileWithChunking(file) {
     const totalSize = file.size;
     
     const readNextChunk = () => {
+      if (!current()) return resolve(null);
       if (offset >= totalSize) {
         // Combine all chunks
         const combined = new Uint8Array(totalSize);
@@ -1095,8 +1165,9 @@ function readFileWithChunking(file) {
       const reader = new FileReader();
       
       reader.onload = (e) => {
+        if (!current()) return resolve(null);
         chunks.push(e.target.result);
-        offset += CHUNK_SIZE;
+        offset += e.target.result.byteLength;
         
         const progress = Math.min(95, (offset / totalSize) * 100);
         const loaded = (offset / 1024 / 1024).toFixed(1);
@@ -1119,7 +1190,7 @@ function readFileWithChunking(file) {
   });
 }
 
-function readFileStandard(file) {
+function readFileStandard(file, current) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     let hasProgressEvents = false;
@@ -1127,13 +1198,14 @@ function readFileStandard(file) {
     // 実際の読み込み量が取れないときは、割合を作らずに「読み込み中」とだけ出す。
     // 以前は乱数で進むバーを見せており、実際の進み具合と関係がなかった。
     const simulateProgress = () => setInterval(() => {
-      if (!hasProgressEvents) setProgress(null, t("toast.loading"));
+      if (!hasProgressEvents && current()) setProgress(null, t("toast.loading"));
     }, 200);
 
     const progressInterval = simulateProgress();
     
     reader.onload = (e) => {
       clearInterval(progressInterval);
+      if (!current()) return resolve(null);
       setProgress(100, t("toast.readDone"));
       resolve(e.target.result);
     };
@@ -1144,7 +1216,7 @@ function readFileStandard(file) {
     };
     
     reader.onprogress = (e) => {
-      if (e.lengthComputable) {
+      if (current() && e.lengthComputable) {
         hasProgressEvents = true;
         clearInterval(progressInterval);
         
@@ -1161,6 +1233,7 @@ function readFileStandard(file) {
 
 /* ------------ Scan ------------ */
 function startScan(){
+  if (STATE.reading) return;
   if (!STATE.buffer){ alert(t("toast.needFile")); return; }
   if (STATE.worker){ alert(t("toast.scanning")); return; }
   const scope = qs("#scanRange").value;
@@ -1202,9 +1275,24 @@ function startScan(){
   }
 
   // Start worker
-  STATE.worker = new Worker("js/worker.js");
-  STATE.worker.onmessage = onScanMessage;
-  STATE.worker.postMessage({ cmd: "scan", fileSize: total, segments, signatures: entries });
+  try {
+    const worker = new Worker("js/worker.js");
+    STATE.worker = worker;
+    worker.onmessage = (event) => {
+      if (STATE.worker === worker) onScanMessage(event);
+    };
+    worker.onerror = worker.onmessageerror = (event) => {
+      event.preventDefault();
+      if (STATE.worker !== worker) return;
+      cancelScan();
+      alert(t("toast.scanError", { message: event.message || t("info.unknown") }));
+    };
+    worker.postMessage({ cmd: "scan", fileSize: total, segments, signatures: entries });
+  } catch (error) {
+    cancelScan();
+    alert(t("toast.scanError", { message: error.message }));
+    return;
+  }
 
   qs("#startScanBtn").disabled = true;
   qs("#cancelScanBtn").disabled = false;
@@ -1230,6 +1318,8 @@ function onScanMessage(e){
     setProgress(progress, t("toast.scanProgress", { count: totalSigs }));
   }
   if (type === "done"){
+    const worker = STATE.worker;
+    STATE.scanned = true;
     STATE.hits = hits || [];
     STATE.scanSkipped = e.data.skipped || null;
     STATE.trailerChecked = e.data.trailerChecked !== false;
@@ -1245,6 +1335,7 @@ function onScanMessage(e){
     setProgress(100, t("toast.scanDone", { count: STATE.hits.length }));
     
     setTimeout(() => {
+      if (STATE.worker !== worker) return;
       cancelScan();
       toast(t("toast.scanDoneDetail", { count: STATE.hits.length }));
       reportSkipped(STATE.scanSkipped, STATE.trailerChecked);
@@ -1750,9 +1841,25 @@ function mergeEntries(newEntries, policy){
 }
 
 /* ------------ Utils ------------ */
+function disableAutosave(){
+  qs("#setAutosave").checked = false;
+  showStorageNote(false);
+}
+
+function showStorageNote(saved){
+  const note = qs('[data-i18n="edit.storageNoteBody"], [data-i18n="edit.sessionOnly"]');
+  note.dataset.i18n = saved ? "edit.storageNoteBody" : "edit.sessionOnly";
+  note.textContent = t(note.dataset.i18n);
+}
+
 function saveLocal(){
   if (qs("#setAutosave")?.checked !== false){
-    localStorage.setItem("msi_dict", JSON.stringify(STATE.dict));
+    try {
+      localStorage.setItem("msi_dict", JSON.stringify(STATE.dict));
+      showStorageNote(true);
+    } catch { disableAutosave(); }
+  } else {
+    showStorageNote(false);
   }
 }
 
@@ -1799,8 +1906,9 @@ function scheduleBackgroundTasks(buffer) {
   };
   
   // Schedule hash calculations with staggered delays
-  scheduleTask(() => calculateFileHashes(buffer), 200);
-  scheduleTask(() => calculateFileEntropy(buffer), 400);
+  const current = () => STATE.buffer === buffer;
+  scheduleTask(() => { if (current()) calculateFileHashes(buffer, current); }, 200);
+  scheduleTask(() => { if (current()) calculateFileEntropy(buffer); }, 400);
 }
 
 async function initializeHexViewProgressive(file, buffer) {
@@ -1810,14 +1918,17 @@ async function initializeHexViewProgressive(file, buffer) {
     STATE.hex.setBuffer(buffer);
   } else if (fileSize <= 10 * 1024 * 1024) { // <= 10MB: small delay
     await new Promise(resolve => setTimeout(resolve, 50));
-    STATE.hex.setBuffer(buffer);
+    if (STATE.buffer === buffer) STATE.hex.setBuffer(buffer);
   } else if (fileSize <= 100 * 1024 * 1024) { // <= 100MB: longer delay
     await new Promise(resolve => setTimeout(resolve, 200));
+    if (STATE.buffer !== buffer) return;
     showPartialHexView(buffer, Math.min(5 * 1024 * 1024, buffer.byteLength)); // Show first 5MB
     
     // Load full buffer after user interaction or delay
     setTimeout(() => {
-      if (STATE.file === file) { // Ensure file hasn't changed
+      const banner = qs("#hexView .hex-partial-info");
+      if (STATE.buffer === buffer && banner) {
+        banner.remove();
         STATE.hex.setBuffer(buffer);
         debugLog('Full HEX view loaded for large file');
       }
